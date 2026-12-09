@@ -1036,8 +1036,13 @@ def agregar_periodos_y_disponible(df: pd.DataFrame, fuente: str, mes_corte_idx: 
     if col_mod_anual in df.columns and col_eje_anual in df.columns:
         com_anual = df[f"{nombre_com} (Anual)"] if nombre_com and f"{nombre_com} (Anual)" in df.columns else 0
         com_periodo = df[f"{nombre_com} (Al {mes_label})"] if nombre_com and f"{nombre_com} (Al {mes_label})" in df.columns else 0
-        df["Disponible (Anual)"] = df[col_mod_anual] - df[col_eje_anual] - com_anual
-        df["Disponible (Al " + mes_label + ")"] = df[col_mod_periodo] - df[col_eje_anual] - com_periodo
+        # Reservado también se resta, igual que la fórmula de la plantilla
+        # (=+G-F-H-M: Modificado - Reservado - Comprometido - Ejercido) que
+        # escribe el Excel. MAP no trae Reservas, así que ahí vale 0.
+        res_anual = df["Reservas (Anual)"] if "Reservas (Anual)" in df.columns else 0
+        res_periodo = df[f"Reservas (Al {mes_label})"] if f"Reservas (Al {mes_label})" in df.columns else 0
+        df["Disponible (Anual)"] = df[col_mod_anual] - res_anual - df[col_eje_anual] - com_anual
+        df["Disponible (Al " + mes_label + ")"] = df[col_mod_periodo] - res_periodo - df[col_eje_anual] - com_periodo
         columnas_valor += ["Disponible (Anual)", f"Disponible (Al {mes_label})"]
 
     # "Ejercido real" (solo SICOP) = Ejercido + Devengado + Ejercido en trámite,
@@ -1404,6 +1409,16 @@ def fecha_desde_nombre_archivo(nombre: str) -> str | None:
     return f"{int(dia)} de {mes_encontrado} de {anio}"
 
 
+def mes_desde_nombre_archivo(nombre: str) -> int | None:
+    """Índice 0-11 del mes que trae el nombre del archivo
+    (ej. 03-SEPTIEMBRE-2026_MAP.csv -> 8), o None si no lo trae."""
+    fecha = fecha_desde_nombre_archivo(nombre)
+    if not fecha:
+        return None
+    mes = fecha.split(" de ")[1]
+    return NOMBRES_MES.index(mes) if mes in NOMBRES_MES else None
+
+
 # ---------------------------------------------------------------------------
 # Interfaz Streamlit
 # ---------------------------------------------------------------------------
@@ -1420,11 +1435,25 @@ def main():
         archivo = st.file_uploader(f"Archivo de {fuente} (.csv o .xlsx)", type=["csv", "xlsx", "xls"])
 
     hoy = date.today()
-    mes_corte_idx = min(hoy.month - 1, 11)
 
     if not archivo:
         st.info("Sube un archivo en la barra lateral para generar el reporte.")
         return
+
+    # Mes de corte del "Al periodo": por default el mes del nombre del
+    # archivo (03-SEPTIEMBRE-2026_MAP.csv -> enero a septiembre); si el
+    # nombre no trae fecha, el mes actual. Se puede cambiar a mano.
+    mes_archivo = mes_desde_nombre_archivo(archivo.name)
+    mes_default = mes_archivo if mes_archivo is not None else min(hoy.month - 1, 11)
+    with st.sidebar:
+        mes_corte_idx = st.selectbox(
+            "Mes de corte (Al periodo)",
+            options=list(range(12)),
+            index=mes_default,
+            format_func=lambda i: f"Enero a {NOMBRES_MES[i]}",
+            help="Los importes 'Al periodo' suman de enero al mes elegido. "
+                 "Por default se toma el mes del nombre del archivo.",
+        )
 
     try:
         df = cargar_crudo(archivo.getvalue(), archivo.name, fuente)
