@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import io
@@ -19,6 +18,8 @@ BURDEOS = "621333"     # encabezados de columnas
 VERDE = "1E5B4F"       # encabezados de grupo ("Anual" / "Al periodo")
 GRIS_TOTAL = "D9D9D9"  # fila de Total general
 GRIS_SUBTOTAL = "1E5B4F"   # fila de Subtotal por unidad
+DORADO_CAPITULO = "E6D7B8"  # fila de Subtotal por capítulo (dorado claro)
+PREFIJO_SUBTOTAL_CAP = "Subtotal Capítulo"  # marca de la fila de subtotal por capítulo
 FORMATO_MONEDA = '_-"$"* #,##0.00_-;\\-"$"* #,##0.00_-;_-"$"* "-"??_-;_-@_-'
 
 THIN_GRIS = Side(style="thin", color="808080")
@@ -1049,7 +1050,8 @@ def agregar_periodos_y_disponible(df: pd.DataFrame, fuente: str, mes_corte_idx: 
     return df, columnas_valor
 
 
-def construir_reporte_plantilla(df: pd.DataFrame, fuente: str, mes_corte_idx: int):
+def construir_reporte_plantilla(df: pd.DataFrame, fuente: str, mes_corte_idx: int,
+                                por_capitulo: bool = False):
     """Reproduce exactamente el formato de formato_estado_del_ejercicio.xlsx:
     Unidad Responsable, Nombre UR, Partida, Nombre Partida + Autorizado/
     Reservado/Modificado/Comprometido (Anual y Al periodo) + Ejercido +
@@ -1083,29 +1085,53 @@ def construir_reporte_plantilla(df: pd.DataFrame, fuente: str, mes_corte_idx: in
         return pd.DataFrame(), [], [], filas, []
 
     agregado = df.groupby(filas, as_index=False)[cols_internas].sum()
+    # Total general sobre las filas de detalle (antes de meter subtotales).
+    totales = {c: agregado[c].sum() for c in cols_internas}
+
+    # Subtotal por capítulo solo si la tabla trae Partida y Nombre Partida.
+    por_capitulo = por_capitulo and "Partida" in filas and filas[-1] != "Partida"
+    cat_capitulos = cargar_catalogo("capitulos.csv", "capitulo", "nombre_capitulo") if por_capitulo else {}
 
     n_unidades = agregado[filas[0]].nunique()
-    if n_unidades > 1:
-        # Una fila de Subtotal al final del bloque de cada unidad (además
-        # del Total general que ya va arriba de todo).
+    if n_unidades > 1 or por_capitulo:
+        # Dentro de cada unidad: partidas de un capítulo + fila "Subtotal
+        # Capítulo X" (si está activado); al final del bloque de la unidad,
+        # su Subtotal (si hay más de una unidad). El Total general va arriba.
         bloques = []
         for _, grupo_ur in agregado.groupby(filas[0], sort=True):
-            bloques.append(grupo_ur)
-            subtotal = {c: "" for c in agregado.columns}
-            subtotal[filas[0]] = grupo_ur.iloc[0][filas[0]]
-            if len(filas) > 1:
-                subtotal[filas[1]] = "Subtotal"
-            for c in cols_internas:
-                subtotal[c] = grupo_ur[c].sum()
-            bloques.append(pd.DataFrame([subtotal]))
+            if por_capitulo:
+                cap_serie = pd.to_numeric(grupo_ur["Partida"], errors="coerce") // 10000
+                for cap_val, grupo_cap in grupo_ur.groupby(cap_serie, sort=True, dropna=False):
+                    bloques.append(grupo_cap)
+                    sub_cap = {c: "" for c in agregado.columns}
+                    sub_cap[filas[0]] = grupo_cap.iloc[0][filas[0]]
+                    if pd.isna(cap_val):
+                        sub_cap[filas[-1]] = f"{PREFIJO_SUBTOTAL_CAP} sin dato"
+                    else:
+                        cap_codigo = int(cap_val) * 1000
+                        nombre_cap = cat_capitulos.get(str(cap_codigo), "")
+                        sub_cap["Partida"] = cap_codigo
+                        sub_cap[filas[-1]] = (f"{PREFIJO_SUBTOTAL_CAP} {cap_codigo}"
+                                              + (f" — {nombre_cap}" if nombre_cap else ""))
+                    for c in cols_internas:
+                        sub_cap[c] = grupo_cap[c].sum()
+                    bloques.append(pd.DataFrame([sub_cap]))
+            else:
+                bloques.append(grupo_ur)
+            if n_unidades > 1:
+                subtotal = {c: "" for c in agregado.columns}
+                subtotal[filas[0]] = grupo_ur.iloc[0][filas[0]]
+                if len(filas) > 1:
+                    subtotal[filas[1]] = "Subtotal"
+                for c in cols_internas:
+                    subtotal[c] = grupo_ur[c].sum()
+                bloques.append(pd.DataFrame([subtotal]))
         agregado = pd.concat(bloques, ignore_index=True)
 
     fila_total = {c: "" for c in agregado.columns}
     fila_total[filas[0]] = "Total general"
-    col_marca_subtotal = filas[1] if len(filas) > 1 else filas[0]
-    solo_datos = agregado[agregado[col_marca_subtotal] != "Subtotal"] if n_unidades > 1 else agregado
     for c in cols_internas:
-        fila_total[c] = solo_datos[c].sum()
+        fila_total[c] = totales[c]
     agregado = pd.concat([pd.DataFrame([fila_total]), agregado], ignore_index=True)
     agregado = agregado[filas + cols_internas]
 
@@ -1279,13 +1305,20 @@ def exportar_excel_oref(pivote: pd.DataFrame, fuente: str, titulo: str, subtitul
     last_row_num = fila_encabezado + len(pivote)
     col_marca_subtotal = filas[1] if len(filas) > 1 else (filas[0] if filas else None)
 
+    col_marca_capitulo = filas[-1] if filas else None
     bloque_inicio = None
+    cap_inicio = None
     for i, (_, fila) in enumerate(pivote.iterrows()):
         r = fila_encabezado + 1 + i
         es_total = str(fila.iloc[0]) == "Total general"
         es_subtotal = (not es_total) and col_marca_subtotal is not None and str(fila.get(col_marca_subtotal, "")) == "Subtotal"
-        if not es_total and not es_subtotal and bloque_inicio is None:
-            bloque_inicio = r
+        es_sub_cap = ((not es_total) and (not es_subtotal) and col_marca_capitulo is not None
+                      and str(fila.get(col_marca_capitulo, "")).startswith(PREFIJO_SUBTOTAL_CAP))
+        if not es_total and not es_subtotal and not es_sub_cap:
+            if bloque_inicio is None:
+                bloque_inicio = r
+            if cap_inicio is None:
+                cap_inicio = r
 
         for j, col in enumerate(pivote.columns, start=1):
             valor = fila[col]
@@ -1302,8 +1335,13 @@ def exportar_excel_oref(pivote: pd.DataFrame, fuente: str, titulo: str, subtitul
                 col_letra = get_column_letter(j)
                 celda.value = f"=SUBTOTAL(9,{col_letra}{first_data_row}:{col_letra}{last_row_num})"
             elif es_subtotal and es_columna_valor and bloque_inicio is not None and r - 1 >= bloque_inicio:
+                # Si hay subtotales por capítulo en medio, SUBTOTAL los
+                # ignora, así que el subtotal de la unidad no los duplica.
                 col_letra = get_column_letter(j)
                 celda.value = f"=SUBTOTAL(9,{col_letra}{bloque_inicio}:{col_letra}{r - 1})"
+            elif es_sub_cap and es_columna_valor and cap_inicio is not None and r - 1 >= cap_inicio:
+                col_letra = get_column_letter(j)
+                celda.value = f"=SUBTOTAL(9,{col_letra}{cap_inicio}:{col_letra}{r - 1})"
             elif rol == "disponible":
                 col_mod = col_por_rol.get(("modificado", periodo))
                 col_res = col_por_rol.get(("reservado", periodo))
@@ -1332,11 +1370,17 @@ def exportar_excel_oref(pivote: pd.DataFrame, fuente: str, titulo: str, subtitul
             elif es_subtotal:
                 celda.font = Font(name="Arial", size=11, bold=True, color="FFFFFF")
                 celda.fill = PatternFill("solid", fgColor=GRIS_SUBTOTAL)
+            elif es_sub_cap:
+                celda.font = Font(name="Arial", size=11, bold=True)
+                celda.fill = PatternFill("solid", fgColor=DORADO_CAPITULO)
             else:
                 celda.font = Font(name="Calibri", size=11)
 
         if es_subtotal:
             bloque_inicio = None
+            cap_inicio = None
+        if es_sub_cap:
+            cap_inicio = None
 
     ws.print_title_rows = f"1:{fila_encabezado}"
 
@@ -1423,7 +1467,17 @@ def main():
             return
         df = df[df["Unidad Responsable"].astype(str).isin(unidades_seleccionadas)]
 
-    pivote, encabezados, grupos, filas, roles = construir_reporte_plantilla(df, fuente, mes_corte_idx)
+    st.subheader("Presentación")
+    por_capitulo = st.toggle(
+        "Subtotales por capítulo",
+        value=True,
+        help="Activado: dentro de cada unidad se suman las partidas por capítulo "
+             "(1000, 2000, 3000…) con su subtotal. Desactivado: sale sin capítulo, "
+             "solo con el subtotal por unidad y el Total general.",
+    )
+
+    pivote, encabezados, grupos, filas, roles = construir_reporte_plantilla(
+        df, fuente, mes_corte_idx, por_capitulo=por_capitulo)
     if pivote.empty:
         st.warning("La base cargada no trae las columnas necesarias (Unidad Responsable / Partida) para armar el reporte.")
         return
